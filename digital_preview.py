@@ -1,4 +1,4 @@
-"""Local source-only preview for digitally authored PDFs: no install, shell, OCR or audio."""
+"""ALTON 0.2.0: local conversion of documents with selectable text."""
 from argparse import ArgumentParser
 from contextlib import redirect_stdout
 from hashlib import sha256
@@ -30,8 +30,14 @@ def definitely_digital(data,engine):
         if d.is_encrypted or not 1<=len(d)<=76 or d.embfile_count():
             raise ValueError('Encrypted, attached-file, empty, or very long PDFs are outside this preview.')
         for p in d:
-            if p.rotation or p.first_annot or p.first_widget or p.get_links() or p.rect.get_area()>1_500_000:
+            if p.rotation or p.first_annot or p.first_widget or p.rect.get_area()>1_500_000:
                 raise ValueError('This preview refuses rotated, interactive and oversized pages.')
+            # Keep visible labels only. Never resolve or copy PDF actions to Word.
+            for link in p.get_links():
+                if link["kind"] == f.LINK_GOTO:
+                    continue
+                if link["kind"] != f.LINK_URI or not link.get("uri", "").lower().startswith(("https://", "http://", "mailto:")):
+                    raise ValueError("Unsupported link action.")
             spans=p.get_texttrace()
             if not any(r['type'] in (0,1) and r['opacity']>=.9 and any(chr(c[0]).isalpha() for c in r['chars']) for r in spans):
                 raise ValueError('This preview refuses scanned, mixed, blank or ambiguous pages.')
@@ -54,7 +60,12 @@ def convert(src,dst,engine):
             z.getinfo('[Content_Types].xml')
         if sha256(load_file(src)).digest()!=sha256(source).digest():
             raise RuntimeError('Source changed during conversion; no output published.')
-        os.link(docx,dst)
+        # On Windows rename fails when dst already exists, including races.
+        # The staging directory lives on the same volume as dst.
+        if os.name == "nt":
+            os.rename(docx, dst)
+        else:
+            os.link(docx, dst)
     return {'output':str(dst),'pages':findings['pages'],'native_math_objects':findings['native_math'],
         'visually_retained_fragments':findings['review_count'],'source_unchanged':True,
         'word_layout_confirmed_for_this_file':False}
