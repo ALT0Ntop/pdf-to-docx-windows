@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
+from shell.native import assets, compile_native, sdk
 
 ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
@@ -16,7 +17,7 @@ PY = Path(sys.base_prefix)
 CSC = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 OUT = ROOT / "dist"
 OUT.mkdir(exist_ok=True)
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 NAME = "ALTON-PDF-Docx-" + VERSION
 FILES = ("digital_preview.py", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt")
 
@@ -60,7 +61,7 @@ def runtime(rt):
             rel = Path(f)
             if rel.is_absolute() or ".." in rel.parts or "__pycache__" in rel.parts: continue
             if rel.parts[0] not in {"pymupdf","docx","lxml","fontTools","typing_extensions.py"} and not rel.parts[0].endswith(".dist-info"): continue
-            if rel.as_posix().startswith(("pymupdf/layout/","pymupdf/mupdf-devel/","lxml/isoschematron/","lxml/includes/")): continue
+            if rel.as_posix().startswith(("pymupdf/layout/","pymupdf/mupdf-devel/","lxml/isoschematron/","lxml/includes/","docx/templates/default-docx-template/")): continue
             if rel.name in ("direct_url.json","RECORD","INSTALLER","REQUESTED"): continue
             if f.hash is None or f.hash.mode != "sha256": raise RuntimeError(str(f))
             data = f.locate().read_bytes()
@@ -71,6 +72,7 @@ def runtime(rt):
 def sources(dest):
     with ZipFile(dest,"w",ZIP_DEFLATED) as z:
         for file in [*map(Path,FILES),Path("build.py"),Path("Setup.cs"),Path(".gitignore"), Path("requirements-build.lock"),
+                     *Path("shell").glob("*.cpp"), Path("shell/native.py"), Path("shell/AppxManifest.xml"),
                      *Path("launcher").glob("*.cs"),*Path("engine").glob("*.py"),*Path("tests").glob("*.py")]:
             z.write(file,file.as_posix())
 
@@ -78,7 +80,9 @@ def stage(app):
     runtime(app/"runtime")
     for f in [*map(Path,FILES),*Path("engine").glob("*.py")]:
         copy(f,app/f)
-    compile_exe(app/"ALTON.exe",sorted(Path("launcher").glob("*.cs")))
+    icon=assets(app)
+    compile_exe(app/"ALTON.exe",sorted(Path("launcher").glob("*.cs")), "/win32icon:"+str(icon))
+    compile_native(app)
     (app/"INSTALL-READY.txt").write_text(VERSION)
     subprocess.run([str(app/"runtime/python.exe"),"-I","-B",str(app/"digital_preview.py"),"--check"],check=True)
 
@@ -88,13 +92,20 @@ def pack(app):
     copy(src,app/"Source.zip")
     manifest = app.parent/"manifest.txt"
     manifest.write_text("\n".join(str(p.relative_to(app)) for p in app.rglob("*") if p.is_file() and p.name!="Uninstall.exe"), encoding="utf8")
-    compile_exe(app/"Uninstall.exe",["Setup.cs"],"/define:REMOVE","/resource:"+str(manifest)+",files")
-    payload=app.parent/"payload.zip"
-    with ZipFile(payload,"w",ZIP_DEFLATED,compresslevel=6) as z:
-        for f in sorted(app.rglob("*")):
-            if f.is_file(): z.write(f,f.relative_to(app).as_posix())
+    uninstaller=app.parent/"Uninstall.exe"
+    compile_exe(uninstaller,["Setup.cs"],"/define:REMOVE","/resource:"+str(manifest)+",files")
+    copy(Path("shell/AppxManifest.xml"),app/"AppxManifest.xml")
+    payload=app.parent/"ALTON.msix"
+    subprocess.run([str(sdk()),"pack","/d",str(app),"/p",str(payload),"/o"],check=True)
+    with ZipFile(payload) as z:
+        if z.testzip() is not None: raise RuntimeError("Bad MSIX")
+        names={p.replace(chr(92),"/") for p in z.namelist()}
+        for p in app.rglob("*"):
+            if p.is_file() and p.relative_to(app).as_posix() not in names:
+                raise RuntimeError("Missing or encoded MSIX path: "+str(p))
     setup=OUT/(NAME+"-Setup.exe")
-    compile_exe(setup,["Setup.cs"],"/resource:"+str(payload)+",payload")
+    compile_exe(setup,["Setup.cs"],"/resource:"+str(payload)+",payload",
+                "/resource:"+str(uninstaller)+",uninstall","/win32icon:"+str(app.parent/"alton.ico"))
     (OUT/"SHA256SUMS.txt").write_text("".join(hashlib.sha256(p.read_bytes()).hexdigest()+"  "+p.name+"\n" for p in (setup,src)),encoding="ascii")
     print(setup,setup.stat().st_size)
 
@@ -103,4 +114,5 @@ if __name__=="__main__":
         app=Path(tmp)/"app"
         stage(app)
         pack(app)
+
 

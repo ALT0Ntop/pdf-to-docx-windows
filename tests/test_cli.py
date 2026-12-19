@@ -5,6 +5,8 @@ from zipfile import ZipFile
 from struct import pack
 from xml.etree import ElementTree as XML
 import subprocess
+import json
+import uuid
 import sys
 import tempfile
 import unittest
@@ -41,7 +43,7 @@ class DigitalPreviewTest(unittest.TestCase):
         )
 
     def assert_no_stage(self):
-        self.assertFalse(list(self.root.glob(".dot-digital-preview-*")))
+        self.assertFalse(list(self.root.glob(".alton-*")))
 
     def test_native_text_and_small_raster(self):
         with pymupdf.open() as pdf:
@@ -76,6 +78,50 @@ class DigitalPreviewTest(unittest.TestCase):
         with ZipFile(self.docx) as z:
             self.assertIn(b"Link caption", z.read("word/document.xml"))
             self.assertNotIn(b"example.org", z.read("word/_rels/document.xml.rels"))
+
+    def test_mixed_pages_survive(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((15,35),"Before")
+            pdf.new_page()
+            page=pdf.new_page()
+            page.insert_text((32,42),"Rotated")
+            page.set_rotation(90)
+            page=pdf.new_page()
+            page.insert_text((32,42),"Note")
+            page.add_text_annot((140,45),"Marker")
+            pdf.new_page().insert_text((15,35),"After")
+            pdf.save(self.pdf)
+        result=self.run_cli()
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(json.loads(result.stdout)["visual_pages"],[3,4])
+        from docx import Document
+        doc=Document(self.docx)
+        self.assertEqual(len(doc.sections),5)
+        self.assertGreater(doc.sections[2].page_width,doc.sections[2].page_height)
+        self.assertIn("Before",[p.text for p in doc.paragraphs])
+        self.assertIn("After",[p.text for p in doc.paragraphs])
+        with ZipFile(self.docx) as z:
+            self.assertEqual(len([s for s in z.namelist() if s.startswith("word/media/")]),2)
+        self.assert_no_stage()
+
+    def test_cancel_no_partial_output(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((15,35),"Sample")
+            pdf.save(self.pdf)
+        token=uuid.uuid4().hex
+        name=Path(tempfile.gettempdir())/("ALTON-"+token)
+        stop,log=name.with_suffix(".stop"),name.with_suffix(".log")
+        stop.touch(exist_ok=False)
+        try:
+            result=subprocess.run([sys.executable,"-I","-B",str(CLI),str(self.pdf),"--output",str(self.docx),
+                                   "--job",token],capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,3,result.stderr)
+            self.assertIn("CANCEL",log.read_text("utf8"))
+            self.assertFalse(self.docx.exists())
+            self.assert_no_stage()
+        finally:
+            stop.unlink(missing_ok=True)
+            log.unlink(missing_ok=True)
 
     def test_empty_page_rejected(self):
         with pymupdf.open() as pdf:

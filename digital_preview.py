@@ -1,90 +1,169 @@
-"""ALTON 0.2.0: local conversion of documents with selectable text."""
+"""ALTON 0.3.0. Convert digital PDFs locally without modifying the source."""
 from argparse import ArgumentParser
 from contextlib import redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 import importlib.metadata as md
 from zipfile import ZipFile
-from xml.etree import ElementTree
-import json,os,sys,tempfile
-BASE=Path(__file__).resolve().parent
-LIMIT=64*1024*1024
-REQUIREMENTS=('PyMuPDF','python-docx','lxml','fontTools','typing_extensions')
+from xml.parsers.expat import ParserCreate
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+
+BASE = Path(__file__).resolve().parent
+REQUIREMENTS = ("PyMuPDF", "python-docx", "lxml", "fontTools", "typing_extensions")
+BLOCK = 1024 * 1024
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Job:
+    def __init__(self, token):
+        self.log = self.stop = None
+        self.last = 0
+        if token:
+            if not re.fullmatch("[a-f0-9]{32}", token):
+                raise ValueError("Invalid job ID")
+            root = Path(tempfile.gettempdir()) / ("ALTON-" + token)
+            self.stop = root.with_suffix(".stop")
+            self.log = root.with_suffix(".log").open("x", encoding="utf8")
+
+    def send(self, message):
+        if self.log:
+            try:
+                print(message.replace("\n", " "), file=self.log, flush=True)
+            except OSError:
+                self.log.close()
+                self.log = None
+
+    def check(self):
+        if self.stop and self.stop.exists():
+            raise Cancelled()
+
+    def progress(self, page, total):
+        self.check()
+        if page in (0, total) or time.monotonic() - self.last > .25:
+            self.send(f"PAGE {page} {total}")
+            self.last = time.monotonic()
+
+
 def check():
-    if sys.version_info[:2]!=(3,12):raise RuntimeError('Preview tested with Python 3.12; use this major/minor.')
-    packages={}
-    for name in REQUIREMENTS:
-        try: packages[name]=md.version(name)
-        except md.PackageNotFoundError:raise RuntimeError('Local dependency missing: '+name) from None
-    sys.path.insert(0,str(BASE/'engine'))
+    if sys.version_info[:2] != (3, 12):
+        raise RuntimeError("Нужен Python 3.12.")
+    packages = {name: md.version(name) for name in REQUIREMENTS}
+    sys.path.insert(0, str(BASE / "engine"))
     import fixed_layout
-    return packages,fixed_layout
-def load_file(p):
-    with p.open('rb') as f: data=f.read(LIMIT+1)
-    if not 0<len(data)<=LIMIT or b'%PDF-' not in data[:1024]:
-        raise ValueError('Only actual PDFs up to 64 MiB are supported.')
-    return data
-def definitely_digital(data,engine):
-    f=engine.fitz
-    with f.open(stream=data,filetype='pdf') as d:
-        if d.is_encrypted or not 1<=len(d)<=76 or d.embfile_count():
-            raise ValueError('Encrypted, attached-file, empty, or very long PDFs are outside this preview.')
-        for p in d:
-            if p.rotation or p.first_annot or p.first_widget or p.rect.get_area()>1_500_000:
-                raise ValueError('This preview refuses rotated, interactive and oversized pages.')
-            # Keep visible labels only. Never resolve or copy PDF actions to Word.
-            for link in p.get_links():
-                if link["kind"] == f.LINK_GOTO:
-                    continue
-                if link["kind"] != f.LINK_URI or not link.get("uri", "").lower().startswith(("https://", "http://", "mailto:")):
-                    raise ValueError("Unsupported link action.")
-            spans=p.get_texttrace()
-            if not any(r['type'] in (0,1) and r['opacity']>=.9 and any(chr(c[0]).isalpha() for c in r['chars']) for r in spans):
-                raise ValueError('This preview refuses scanned, mixed, blank or ambiguous pages.')
-            if any(r['type'] not in (0,1) for r in spans):
-                raise ValueError('PDF contains text layers this preview does not qualify.')
-            if engine.has_near_full_page_raster(p):
-                raise ValueError('PDF contains near-full-page raster coverage; retained original.')
-def convert(src,dst,engine):
-    if (src==dst or src.suffix.casefold()!='.pdf' or dst.suffix.casefold()!='.docx'
-        or dst.exists() or not dst.parent.is_dir()):
-        raise ValueError('Choose an actual PDF and a new DOCX path.')
-    source=load_file(src); definitely_digital(source,engine)
-    with tempfile.TemporaryDirectory(prefix='.dot-digital-preview-',dir=dst.parent) as temp:
-        t=Path(temp);snapshot=t/'snapshot.pdf';docx=t/'result.docx'
-        snapshot.write_bytes(source)
+    return packages, fixed_layout
+
+
+def digest(src, job, copy=None):
+    value = sha256()
+    with src.open("rb") as stream:
+        while data := stream.read(BLOCK):
+            job.check()
+            if copy:
+                copy.write(data)
+            value.update(data)
+    return value.digest()
+
+
+def validate(path, pages, job):
+    sections = 0
+    parser = ParserCreate()
+    def start(name, attrs):
+        nonlocal sections
+        if name == "w:sectPr":
+            sections += 1
+    parser.StartElementHandler = start
+    with ZipFile(path) as package:
+        package.getinfo("[Content_Types].xml")
+        package.getinfo("word/_rels/document.xml.rels")
+        with package.open("word/document.xml") as xml:
+            while data := xml.read(BLOCK):
+                job.check()
+                parser.Parse(data, False)
+            parser.Parse(b"", True)
+    if sections != pages:
+        raise RuntimeError("Не все страницы попали в DOCX.")
+
+
+def convert(src, dst, engine, job):
+    if src.suffix.casefold() != ".pdf" or not src.is_file():
+        raise ValueError("Выберите существующий PDF.")
+    if dst.suffix.casefold() != ".docx" or dst.exists() or not dst.parent.is_dir():
+        raise ValueError("Нужно свободное имя DOCX в существующей папке.")
+    with tempfile.TemporaryDirectory(prefix=".alton-", dir=dst.parent) as temp:
+        snapshot = Path(temp) / "snapshot.pdf"
+        docx = Path(temp) / "result.docx"
+        job.send("COPY")
+        with snapshot.open("xb") as target:
+            original = digest(src, job, target)
         with redirect_stdout(sys.stderr):
-            findings=engine.write_doc(snapshot,docx,True)
-        with ZipFile(docx) as z:
-            ElementTree.fromstring(z.read('word/document.xml'))
-            z.getinfo('[Content_Types].xml')
-        if sha256(load_file(src)).digest()!=sha256(source).digest():
-            raise RuntimeError('Source changed during conversion; no output published.')
-        # On Windows rename fails when dst already exists, including races.
-        # The staging directory lives on the same volume as dst.
+            info = engine.write_doc(snapshot, docx, progress=job.progress)
+        job.send("VERIFY")
+        validate(docx, info["pages"], job)
+        if digest(src, job) != original:
+            raise RuntimeError("PDF изменился во время обработки. Повторите запуск.")
+        job.check()
         if os.name == "nt":
-            os.rename(docx, dst)
+            os.rename(docx, dst)  # Atomic and fails if a competing writer won.
         else:
             os.link(docx, dst)
-    return {'output':str(dst),'pages':findings['pages'],'native_math_objects':findings['native_math'],
-        'visually_retained_fragments':findings['review_count'],'source_unchanged':True,
-        'word_layout_confirmed_for_this_file':False}
+    visual = info["visual_pages"]
+    job.send("DONE " + str(len(visual)) + " " + ", ".join(map(str, visual[:12])))
+    return dict(output=str(dst), pages=info["pages"], native_math_objects=info["native_math"],
+                visually_retained_fragments=info["review_count"], visual_pages=visual,
+                editable_pages=info["editable_pages"], source_unchanged=True,
+                word_layout_confirmed_for_this_file=False)
+
+
 def main():
-    a=ArgumentParser()
-    a.add_argument('--check',action='store_true')
-    a.add_argument('input',type=Path,nargs='?')
-    a.add_argument('--output',type=Path)
-    opt=a.parse_args()
-    packages,engine=check()
-    if opt.check:
-        if opt.input or opt.output: raise ValueError('--check does not take paths.')
-        return {'result':'preflight only: no conversion and no install','python':sys.version.split()[0],'local_dependencies':packages}
-    if not opt.input: raise ValueError('Provide a PDF or use --check.')
-    src=opt.input.resolve()
-    out=(opt.output or src.with_name(src.stem+' [digital preview].docx')).resolve()
-    return convert(src,out,engine)
-if __name__=='__main__':
-    try: print(json.dumps(main(),ensure_ascii=True))
-    except (ValueError,OSError,RuntimeError) as e:
-        print(str(e),file=sys.stderr)
-        sys.exit(1)
+    parser = ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("input", type=Path, nargs="?")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--job", help="Desktop progress channel", metavar="ID")
+    opt = parser.parse_args()
+    job = Job(opt.job)
+    try:
+        packages, engine = check()
+        if opt.check:
+            if opt.input or opt.output:
+                raise ValueError("--check does not take paths.")
+            result = dict(result="preflight", python=sys.version.split()[0], local_dependencies=packages)
+        else:
+            if not opt.input:
+                raise ValueError("Provide a PDF or use --check.")
+            src = opt.input.resolve()
+            out = (opt.output or src.with_name(src.stem+" [digital preview].docx")).absolute()
+            result = convert(src, out, engine, job)
+        print(json.dumps(result, ensure_ascii=True))
+        return 0
+    except Cancelled:
+        job.send("CANCEL")
+        return 3
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        msg = "Не удалось прочитать PDF. Проверьте файл и повторите попытку."
+        if isinstance(exc, PermissionError):
+            msg = "Нет доступа к файлу или папке. Проверьте права на запись."
+        elif isinstance(exc, FileExistsError):
+            msg = "Файл уже появился в папке. Повторите запуск."
+        elif isinstance(exc, OSError) and exc.errno == 28:
+            msg = "Недостаточно места на диске."
+        elif isinstance(exc, (ValueError, RuntimeError)) and any("А" <= c <= "я" for c in str(exc)):
+            msg = str(exc)[:180]
+        job.send("ERROR " + msg)
+        return 1
+    finally:
+        if job.log:
+            job.log.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -19,6 +19,16 @@ def main(setup):
         return r.stdout
     with tempfile.TemporaryDirectory() as tmp:
         folder=Path(tmp)/"Программа ALTON"
+        msix=Path(tmp)/"Windows11.msix"
+        run(setup,"--export-msix",msix)
+        with ZipFile(msix) as package:
+            assert package.testzip() is None
+            manifest=XML.fromstring(package.read("AppxManifest.xml"))
+            assert "PdfCommand.dll" in package.namelist()
+            assert any(n.get("Type")==".pdf" for n in manifest.iter())
+            cls=next(n for n in manifest.iter() if n.tag.endswith("}Class"))
+            verb=next(n for n in manifest.iter() if n.tag.endswith("}Verb"))
+            assert cls.get("Id")==verb.get("Clsid") and cls.get("Path")=="PdfCommand.dll"
         run(setup,"--extract",folder)
         run(setup,"--extract",folder,expected=1)
         py=folder/"runtime/python.exe"
@@ -45,6 +55,14 @@ def main(setup):
                 text="".join(XML.fromstring(z.read("word/document.xml")).itertext()).replace("\xa0"," ")
                 assert "Тестовый документ" in text and "Web reference" in text, ascii(text)
                 assert b"example.org" not in z.read("word/_rels/document.xml.rels")
+        other=Path(tmp)/"next.pdf"
+        other.write_bytes(before)
+        broken=Path(tmp)/"broken.pdf"
+        broken.write_bytes(b"not pdf")
+        run(folder/"ALTON.exe","--quiet",broken,other,expected=1)
+        assert not broken.with_suffix(".docx").exists()
+        assert other.with_suffix(".docx").is_file()
+        print("PASS: verified MSIX manifest and batch recovery")
         print("PASS: extract, existing folder, isolated runtime, source, Cyrillic, URI, repeat, original intact")
 
 if __name__=="__main__":

@@ -67,8 +67,7 @@ class NativeCyrillicMask:
         def get_trial():
             if self.trial is None:
                 # Cloning only the page drops document-level OCG visibility.
-                data = page.parent.tobytes(encryption=fitz.PDF_ENCRYPT_NONE)
-                self.trial = fitz.open(stream=data, filetype='pdf')
+                self.trial = fitz.open(page.parent.name)
             return self.trial
 
         clips = [(tile + (-.5, -.5, .5, .5)) & page.rect for tile in formula_tiles]

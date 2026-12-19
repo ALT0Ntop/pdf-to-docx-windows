@@ -99,15 +99,8 @@ internal static class OwnedChildJob
         return Path.GetFullPath(path);
     }
 
-    internal static void Run(string app,string cwd,string[] args,int timeoutMs)
+    internal static uint RunWithExitCode(string app,string cwd,string[] args,Action poll)
     {
-        uint result=RunWithExitCode(app,cwd,args,timeoutMs);
-        if(result!=0) throw new IOException("Converter process exit code: "+result);
-    }
-
-    internal static uint RunWithExitCode(string app,string cwd,string[] args,int timeoutMs)
-    {
-        if(timeoutMs<1 || timeoutMs>900000) throw new ArgumentOutOfRangeException("timeoutMs");
         app=CheckedAbsolute(app);
         cwd=CheckedAbsolute(cwd);
         if (!File.Exists(app) || !Directory.Exists(cwd)) throw new FileNotFoundException("Converter process not found",app);
@@ -129,8 +122,8 @@ internal static class OwnedChildJob
             if(!AssignProcessToJobObject(job,child.Process)) throw Error("AssignProcessToJobObject");
             assigned=true;
             if(ResumeThread(child.Thread)==uint.MaxValue) throw Error("ResumeThread");
-            uint wait=WaitForSingleObject(child.Process,(uint)timeoutMs);
-            if(wait==WAIT_TIMEOUT) throw new TimeoutException("Converter process exceeded its deadline");
+            uint wait;
+            while((wait=WaitForSingleObject(child.Process,300))==WAIT_TIMEOUT) poll();
             if(wait!=WAIT_OBJECT_0) throw Error("WaitForSingleObject");
             uint rc;
             if(!GetExitCodeProcess(child.Process,out rc)) throw Error("GetExitCodeProcess");

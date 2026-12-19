@@ -1,12 +1,7 @@
 """Local PDF → positioned editable DOCX. Does not change the PDF on disk."""
-import argparse
 import hashlib
-import io
-import os
 import re
 import sys
-import tempfile
-from zipfile import ZipFile
 from xml.etree import ElementTree
 from pathlib import Path
 from collections import Counter
@@ -26,29 +21,24 @@ from whole_equations import solve as whole_equations
 from wrap_trial import propose_wraps
 from fence_narrow import select as narrow_fences
 from series_bulk import parse_series
+from stream_docx import PageWriter
 from vector_tiles import VectorPage, VectorPictures
 from cyrillic_mask import NativeCyrillicMask
 from symbol_map import map_symbol
 
 import pymupdf as fitz
 from docx import Document
-from docx.enum.section import WD_ORIENT, WD_SECTION
-from docx.image.image import Image
-from docx.opc.constants import RELATIONSHIP_TYPE
-from docx.opc.packuri import PackURI
+from docx.enum.section import WD_ORIENT
 from docx.oxml.shape import CT_Inline
-from docx.parts.image import ImagePart
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
 from docx.text.paragraph import Paragraph
 
-WATERMARK_NAMES = frozenset(("watermark", "watermarks", "водяной знак", "водяные знаки"))
 MATH_FONT = re.compile(r"symbol|euclid|mathtype|cmsy|cmex|math", re.I)
 BODY_LETTER = re.compile(r"[А-Яа-яЁё]")
-MAX_PAGES = 400
 MAX_ASSET_PIXELS = 5_000_000
-MAX_ASSET_BYTES = 128 * 1024 * 1024
+MAX_PAGE_ASSET_BYTES = 64 * 1024 * 1024
 MAX_LINE_COUNT = 3000
 
 
@@ -209,8 +199,8 @@ def add_text(doc, page, spans, box, direction):
 
 class Pictures:
     """Insert image parts efficiently without rescanning all Word shapes."""
-    def __init__(self, doc):
-        self.doc = doc
+    def __init__(self, doc, writer):
+        self.writer = writer
         self.next_shape = doc.part.next_id
         self.image_ids = {}
 
@@ -220,10 +210,7 @@ class Pictures:
         if rid is None:
             number = len(self.image_ids) + 1
             rid = f"rIdDotPdfImage{number}"
-            image = Image.from_file(io.BytesIO(blob))
-            uri = PackURI(f"/word/media/dotpdf-{number}.png")
-            part = ImagePart.from_image(image, uri)
-            self.doc.part.rels.add_relationship(RELATIONSHIP_TYPE.IMAGE, part, rid)
+            self.writer.picture(rid, blob, "png")
             self.image_ids[digest] = rid
         node = CT_Inline.new_pic_inline(self.next_shape, rid, "PDF graphic", Pt(width), Pt(height))
         if background is not None:
@@ -482,238 +469,232 @@ def keep_span_groups(rawspans, removed):
     if group:
         yield group
 
-def write_doc(src, temp, remove_watermark):
+def native_page(doc, page, pictures, vectors, mask, font_proof_cache, native_math,
+                review_math, review_by_page, artwork, index):
+    total_native = byte_count = total_tiles = 0
+    math=PageMath(page)
+    content=math.raw
+    text_lines = []
+    drawing_tiles = graphics(page)
+    formula_tiles = []
+    proposals=narrow_fences(page,math,propose_wraps(page,math,whole_equations(math)),font_proof_cache)
+    proposals=parse_series(page,math,proposals,font_proof_cache,drawing_tiles)
+    removed=set().union(*(row[4] for row in proposals))
+    for block in content["blocks"]:
+        for line in block.get("lines", ()):
+            box = rotate_bbox(page, line["bbox"])
+            if box.is_empty:
+                continue
+            if not page.rotation and line["dir"][0] > .995:
+                for spans in keep_span_groups(line["spans"],removed):
+                    groups = split_math(spans)
+                    for is_math, segment in groups:
+                        region = bounds(segment)
+                        visual_box = rotate_bbox(page, region)
+                        if visual_box.is_empty:
+                            continue
+                        if is_math:
+                            formula_tiles.append(visual_box)
+                        else:
+                            text_lines.append((visual_box, segment, region, line["dir"]))
+            else:
+                formula_tiles.append(box)
+    for box,result,size,rules,_,baseline in proposals:
+        # The row and every verified structure belong to one OMML object.
+        # Position from its baseline instead of float-anchoring to the top
+        # of the highest script; fractions have different Word metrics.
+        y0=max(0,min(box.y0,baseline-size))
+        if result.reason=='complete-chain-nary':
+            y0=max(0,y0-.53*size)
+        fr=fitz.Rect(box.x0,y0,min(page.rect.x1,box.x1+max(8,box.width*.26)),box.y1)
+        # Word can consume disproportionately more width around a
+        # relation in short inline chains. Larger rows already have
+        # sufficient relative room and keep their original scale.
+        fit = (.82 if box.width < 100 else .97) if not rules else 1.0
+        if result.reason=='complete-chain-nary': fit=.875
+        if result.reason=='complete-chain-nary':
+            dy=min(fr.y0,.80*size)
+            fr=fitz.Rect(fr.x0,fr.y0-dy,fr.x1,fr.y1-dy)
+        if result.reason=='complete-chain-fence':
+            dy=min(fr.y0,.65*size)
+            fr=fitz.Rect(fr.x0,fr.y0-dy,fr.x1,fr.y1-dy)
+        if result.reason in ('complete-chain-sum','complete-chain-sum-norm'):
+            fit=.875
+            dy=min(fr.y0,.55*size)
+            fr=fitz.Rect(fr.x0,fr.y0-dy,fr.x1,fr.y1-dy)
+        add_equation(frame(doc,fr),Region(result,size*fit))
+        native_math[result.reason]+=1
+        total_native+=1
+        # Adjacent original PUA crops can intrude into the same box
+        # solely from font ascenders/descenders. Do not copy their
+        # pixels back into the recognized equation frame.
+        cut=(box+(-.37,-.35,.37,.35))&page.rect
+        formula_tiles=[sub for tile in formula_tiles for sub in _exclude_rect(tile,cut)]
+        masks=[fitz.Rect(l-1,y-.9,r+1,y+.9) for l,y,r in rules]
+        drawing_tiles=[d for d in drawing_tiles if not any((d&m).get_area()>d.get_area()*.94 for m in masks)]
+    if len(text_lines) + len(drawing_tiles) + len(formula_tiles) > MAX_LINE_COUNT:
+        raise ValueError(f"Слишком много объектов на странице {index+1}.")
+    # Separate drawing-only and formula layers. Only the latter should
+    # copy native PDF glyphs into images.
+    formula_tiles, text_lines = consolidate_formulas(
+        formula_tiles, text_lines, page.rect)
+    if formula_tiles or drawing_tiles:
+        text_lines,formula_tiles,drawing_tiles=place_math_rows(doc,page,math,text_lines,formula_tiles,drawing_tiles,native_math)
+        text_lines,formula_tiles=math.promote_overbars(text_lines,formula_tiles)
+        text_lines,formula_tiles=math.promote_fractions(text_lines,formula_tiles)
+        unresolved=[]
+        for i,box in enumerate(formula_tiles):
+            # An editable replacement may not share glyphs with adjacent
+            # native text or another exact visual equation tile.
+            def excessive(other):
+                hit=(box & other).get_area()
+                return hit>max(1.5,min(box.get_area(),other.get_area())*.155)
+            shared_text=any(excessive(b) for b,_,_,_ in text_lines)
+            shared_formula=any(excessive(other) for j,other in enumerate(formula_tiles) if i!=j)
+            result=math.classify(box)
+            flat=result.outcome.reason=="flat"
+            if flat and result.outcome.status=="native":
+                # Give Word's equation spacing 2–6 pts of extra room.
+                spill=fitz.Rect(box.x1,box.y0,box.x1+min(6,max(2,box.width*.08)),box.y1)
+                shared_text=shared_text or any((spill & b).get_area()>2.2 for b,_,_,_ in text_lines)
+                shared_formula=shared_formula or any((spill & other).get_area()>2.2 for j,other in enumerate(formula_tiles) if i!=j)
+            if result.outcome.status!="native" or shared_text or shared_formula:
+                unresolved.append(box)
+                review_math["shared-content" if shared_text or shared_formula else result.outcome.reason]+=1
+                review_by_page[index+1]+=1
+                continue
+            math_frame=fitz.Rect(box.x0,max(0,box.y0-.65),min(page.rect.x1,box.x1+max(8,box.width*.30)),box.y1)
+            add_equation(frame(doc,math_frame), result)
+            native_math[result.outcome.reason]+=1
+            # A separate raster copy of the exact mathematical rule would double it.
+            drawing_tiles=[d for d in drawing_tiles if ((d & (box+(-1.5,-1.5,1.5,1.5))).get_area() < d.get_area()*.96)]
+            total_native+=1
+        formula_tiles=unresolved
+    for box, spans, region, direction in text_lines:
+        add_text(doc, page, spans, region, direction)
+        total_native += 1
+    mixed_art = any((box & tile).get_area() > 0
+                    for box in ([item[0] for item in text_lines] + formula_tiles)
+                    for tile in drawing_tiles)
+    svg_page=None
+    if drawing_tiles and not page.get_image_info():
+        try: svg_page=VectorPage(page)
+        except (ValueError,RuntimeError,TypeError): pass
+    with drawing_display(page) if mixed_art else fitz.open() as vector:
+        vector_view = vector[0].get_displaylist() if mixed_art else None
+        display = page.get_displaylist(annots=True) if drawing_tiles or formula_tiles else None
+        background = None
+        if mixed_art:
+            background = doc.add_paragraph()
+            spacing = background._p.get_or_add_pPr()
+            xml(spacing, "spacing", before=0, after=0, line=20, lineRule="exact")
+        formula_view=mask.display(page,text_lines,formula_tiles) or display
+        for tiles, view, host, drawings in ((drawing_tiles, vector_view or display, background, True), (formula_tiles, formula_view, None, False)):
+            for tile in tiles:
+                tile = (tile + (-.5, -.5, .5, .5)) & page.rect
+                svg=svg_page.crop(tile) if drawings and svg_page is not None else None
+                size,is_vector=clip_image(doc,pictures,page.rect,view,tile,host,svg=svg,vector_parts=vectors,review_page=None if drawings else index+1)
+                if drawings:
+                    artwork["vector" if is_vector else "pixel"]+=1
+                byte_count += size
+                total_tiles += 1
+                if byte_count > MAX_PAGE_ASSET_BYTES:
+                    raise ValueError("Изображения в документе превышают допустимый объём.")
+    if not text_lines and not drawing_tiles and not formula_tiles and not proposals:
+        # A physically blank PDF page still needs a Word section.
+        if page.get_image_info() or content["blocks"]:
+            raise ValueError(f"Не удалось перенести страницу {index+1}.")
+        doc.add_paragraph()
+    return total_native
+
+
+def visual_page(doc, pictures, page):
+    rect = page.rect
+    if rect.is_empty or rect.is_infinite:
+        raise ValueError(f"Некорректный размер страницы {page.number+1}.")
+    factor = min(1.0, 1584 / max(rect.width, rect.height))
+    bounds = fitz.Rect(0, 0, max(10, rect.width*factor), max(10, rect.height*factor))
+    set_page(doc.sections[0], bounds)
+    scale = min(2.0, (MAX_ASSET_PIXELS / rect.get_area()) ** 0.5,
+                8192 / max(rect.width, rect.height))
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale,scale), alpha=False, annots=True)
+    # Anchor to the physical page, avoiding a second page from inline line height.
+    pictures.add(doc.add_paragraph(), pix.tobytes("png"), rect.width*factor,
+                 rect.height*factor, background=bounds)
+
+
+def write_doc(src, temp, progress=None):
     doc = Document()
-    pictures = Pictures(doc)
-    vectors = VectorPictures(doc)
-    native_math=Counter()
-    review_math=Counter()
-    review_by_page=Counter()
-    artwork=Counter()
     n = doc.styles["Normal"]
     n.font.name = "Times New Roman"
     n.font.size = Pt(1)
     n.paragraph_format.space_before = n.paragraph_format.space_after = Pt(0)
     mask=NativeCyrillicMask()
-    source = fitz.open(str(src))
-    active = source
+    writer=PageWriter(Path(temp), doc)
+    pictures=Pictures(doc,writer)
+    vectors=VectorPictures(doc,writer)
+    font_cache={}
+    review_by_page=Counter()
+    native=reviewed=editable=0
+    visual=[]
+    text_seen=False
+    raster_seen=False
     try:
-        if source.needs_pass or source.is_encrypted:
-            raise ValueError("Для открытия PDF требуется пароль.")
-        if not 1 <= source.page_count <= MAX_PAGES:
-            raise ValueError(f"Допустимо от 1 до {MAX_PAGES} страниц.")
-        if remove_watermark:
-            ocgs = source.get_ocgs()
-            marks = {xref for xref, obj in ocgs.items()
-                     if obj.get("name", "").strip().casefold() in WATERMARK_NAMES}
-            if marks:
-                layer = source.get_layer()
-                off = set(layer.get("off", [])) | marks
-                on = (set(layer.get("on", [])) | {n for n, o in ocgs.items() if o.get("on")}) - off
-                # A base OFF keeps even the first OCG disabled on readers whose
-                # default ON configuration mishandles an OFF entry.
-                source.set_layer(-1, basestate=("OFF" if not on else layer.get("basestate")),
-                                 off=sorted(off), on=sorted(on))
-                active = fitz.open(stream=source.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP), filetype="pdf")
-                if active.needs_pass or active.is_encrypted:
-                    raise ValueError("Не удалось прочитать PDF без пароля.")
-        # Do not build dozens of raster assets before telling the wrapper to
-        # use its separate OCR route for image-only input.
-        if not any(any(c.isalpha() for c in page.get_text("text")) for page in active):
-            raise NoRealText("В PDF не найден текстовый слой.")
-        byte_count = total_native = total_tiles = 0
-        font_proof_cache={}
-        for index, page in enumerate(active):
-            sec = doc.sections[0] if not index else doc.add_section(WD_SECTION.NEW_PAGE)
-            set_page(sec, page.rect)
-            math=PageMath(page)
-            content=math.raw
-            text_lines = []
-            drawing_tiles = graphics(page)
-            formula_tiles = []
-            proposals=narrow_fences(page,math,propose_wraps(page,math,whole_equations(math)),font_proof_cache)
-            proposals=parse_series(page,math,proposals,font_proof_cache,drawing_tiles)
-            removed=set().union(*(row[4] for row in proposals))
-            for block in content["blocks"]:
-                for line in block.get("lines", ()):
-                    box = rotate_bbox(page, line["bbox"])
-                    if box.is_empty:
-                        continue
-                    if not page.rotation and line["dir"][0] > .995:
-                        for spans in keep_span_groups(line["spans"],removed):
-                            groups = split_math(spans)
-                            for is_math, segment in groups:
-                                region = bounds(segment)
-                                visual_box = rotate_bbox(page, region)
-                                if visual_box.is_empty:
-                                    continue
-                                if is_math:
-                                    formula_tiles.append(visual_box)
-                                else:
-                                    text_lines.append((visual_box, segment, region, line["dir"]))
+        with fitz.open(str(src)) as pdf:
+            if not pdf.is_pdf or pdf.needs_pass or pdf.is_encrypted:
+                raise ValueError("Нужен PDF без пароля.")
+            count=len(pdf)
+            if not count:
+                raise NoRealText("В PDF нет страниц.")
+            for index,page in enumerate(pdf):
+                if progress:
+                    progress(index, count)
+                if index and index % 32 == 0:
+                    fitz.TOOLS.store_shrink(50)
+                    font_cache.clear()
+                number=index+1
+                rect=page.rect
+                try:
+                    raster=has_near_full_page_raster(page)
+                    raster_seen |= raster
+                    # Hidden OCR text, form fields and annotations must never
+                    # expose concealed text or drop a visible mark.
+                    if raster:
+                        raise UnsupportedRasterOverlay("raster")
+                    spans=page.get_texttrace()
+                    visible=any(r['type'] in (0,1) and r['opacity']>0 and r['chars'] for r in spans)
+                    text_seen |= visible
+                    set_page(doc.sections[0],rect)
+                    if (page.rotation or page.first_annot or page.first_widget
+                        or any(r['type'] not in (0,1) or r['opacity'] < .9 for r in spans)):
+                        raise ValueError("visual")
+                    if not visible:
+                        if page.get_image_info() or page.get_drawings():
+                            raise ValueError("artwork")
+                        doc.add_paragraph()
                     else:
-                        formula_tiles.append(box)
-            for box,result,size,rules,_,baseline in proposals:
-                # The row and every verified structure belong to one OMML object.
-                # Position from its baseline instead of float-anchoring to the top
-                # of the highest script; fractions have different Word metrics.
-                y0=max(0,min(box.y0,baseline-size))
-                if result.reason=='complete-chain-nary':
-                    y0=max(0,y0-.53*size)
-                fr=fitz.Rect(box.x0,y0,min(page.rect.x1,box.x1+max(8,box.width*.26)),box.y1)
-                # Word can consume disproportionately more width around a
-                # relation in short inline chains. Larger rows already have
-                # sufficient relative room and keep their original scale.
-                fit = (.82 if box.width < 100 else .97) if not rules else 1.0
-                if result.reason=='complete-chain-nary': fit=.875
-                if result.reason=='complete-chain-nary':
-                    dy=min(fr.y0,.80*size)
-                    fr=fitz.Rect(fr.x0,fr.y0-dy,fr.x1,fr.y1-dy)
-                if result.reason=='complete-chain-fence':
-                    dy=min(fr.y0,.65*size)
-                    fr=fitz.Rect(fr.x0,fr.y0-dy,fr.x1,fr.y1-dy)
-                if result.reason in ('complete-chain-sum','complete-chain-sum-norm'):
-                    fit=.875
-                    dy=min(fr.y0,.55*size)
-                    fr=fitz.Rect(fr.x0,fr.y0-dy,fr.x1,fr.y1-dy)
-                add_equation(frame(doc,fr),Region(result,size*fit))
-                native_math[result.reason]+=1
-                total_native+=1
-                # Adjacent original PUA crops can intrude into the same box
-                # solely from font ascenders/descenders. Do not copy their
-                # pixels back into the recognized equation frame.
-                cut=(box+(-.37,-.35,.37,.35))&page.rect
-                formula_tiles=[sub for tile in formula_tiles for sub in _exclude_rect(tile,cut)]
-                masks=[fitz.Rect(l-1,y-.9,r+1,y+.9) for l,y,r in rules]
-                drawing_tiles=[d for d in drawing_tiles if not any((d&m).get_area()>d.get_area()*.94 for m in masks)]
-            if len(text_lines) + len(drawing_tiles) + len(formula_tiles) > MAX_LINE_COUNT:
-                raise ValueError(f"Слишком много объектов на странице {index+1}.")
-            # Separate drawing-only and formula layers. Only the latter should
-            # copy native PDF glyphs into images.
-            formula_tiles, text_lines = consolidate_formulas(
-                formula_tiles, text_lines, page.rect)
-            if formula_tiles or drawing_tiles:
-                text_lines,formula_tiles,drawing_tiles=place_math_rows(doc,page,math,text_lines,formula_tiles,drawing_tiles,native_math)
-                text_lines,formula_tiles=math.promote_overbars(text_lines,formula_tiles)
-                text_lines,formula_tiles=math.promote_fractions(text_lines,formula_tiles)
-                unresolved=[]
-                for i,box in enumerate(formula_tiles):
-                    # An editable replacement may not share glyphs with adjacent
-                    # native text or another exact visual equation tile.
-                    def excessive(other):
-                        hit=(box & other).get_area()
-                        return hit>max(1.5,min(box.get_area(),other.get_area())*.155)
-                    shared_text=any(excessive(b) for b,_,_,_ in text_lines)
-                    shared_formula=any(excessive(other) for j,other in enumerate(formula_tiles) if i!=j)
-                    result=math.classify(box)
-                    flat=result.outcome.reason=="flat"
-                    if flat and result.outcome.status=="native":
-                        # Give Word's equation spacing 2–6 pts of extra room.
-                        spill=fitz.Rect(box.x1,box.y0,box.x1+min(6,max(2,box.width*.08)),box.y1)
-                        shared_text=shared_text or any((spill & b).get_area()>2.2 for b,_,_,_ in text_lines)
-                        shared_formula=shared_formula or any((spill & other).get_area()>2.2 for j,other in enumerate(formula_tiles) if i!=j)
-                    if result.outcome.status!="native" or shared_text or shared_formula:
-                        unresolved.append(box)
-                        review_math["shared-content" if shared_text or shared_formula else result.outcome.reason]+=1
-                        review_by_page[index+1]+=1
-                        continue
-                    math_frame=fitz.Rect(box.x0,max(0,box.y0-.65),min(page.rect.x1,box.x1+max(8,box.width*.30)),box.y1)
-                    add_equation(frame(doc,math_frame), result)
-                    native_math[result.outcome.reason]+=1
-                    # A separate raster copy of the exact mathematical rule would double it.
-                    drawing_tiles=[d for d in drawing_tiles if ((d & (box+(-1.5,-1.5,1.5,1.5))).get_area() < d.get_area()*.96)]
-                    total_native+=1
-                formula_tiles=unresolved
-            for box, spans, region, direction in text_lines:
-                add_text(doc, page, spans, region, direction)
-                total_native += 1
-            mixed_art = any((box & tile).get_area() > 0
-                            for box in ([item[0] for item in text_lines] + formula_tiles)
-                            for tile in drawing_tiles)
-            svg_page=None
-            if drawing_tiles and not page.get_image_info():
-                try: svg_page=VectorPage(page)
-                except (ValueError,RuntimeError,TypeError): pass
-            with drawing_display(page) if mixed_art else fitz.open() as vector:
-                vector_view = vector[0].get_displaylist() if mixed_art else None
-                display = page.get_displaylist(annots=True) if drawing_tiles or formula_tiles else None
-                background = None
-                if mixed_art:
-                    background = doc.add_paragraph()
-                    spacing = background._p.get_or_add_pPr()
-                    xml(spacing, "spacing", before=0, after=0, line=20, lineRule="exact")
-                formula_view=mask.display(page,text_lines,formula_tiles) or display
-                for tiles, view, host, drawings in ((drawing_tiles, vector_view or display, background, True), (formula_tiles, formula_view, None, False)):
-                    for tile in tiles:
-                        tile = (tile + (-.5, -.5, .5, .5)) & page.rect
-                        svg=svg_page.crop(tile) if drawings and svg_page is not None else None
-                        size,is_vector=clip_image(doc,pictures,page.rect,view,tile,host,svg=svg,vector_parts=vectors,review_page=None if drawings else index+1)
-                        if drawings:
-                            artwork["vector" if is_vector else "pixel"]+=1
-                        byte_count += size
-                        total_tiles += 1
-                        if byte_count > MAX_ASSET_BYTES:
-                            raise ValueError("Изображения в документе превышают допустимый объём.")
-            if not text_lines and not drawing_tiles and not formula_tiles and not proposals:
-                # A physically blank PDF page still needs a Word section.
-                if page.get_image_info() or content["blocks"]:
-                    raise ValueError(f"Не удалось перенести страницу {index+1}.")
-                doc.add_paragraph()
-        if not total_native:
-            raise ValueError("Не удалось получить редактируемый текст из PDF.")
-        doc.save(temp)
-        print(f"pages={active.page_count} native_lines={total_native} visual_assets={total_tiles} equations={dict(native_math)} review={dict(review_math)} drawings={dict(artwork)}")
-        return {"pages": active.page_count, "native_math":sum(native_math.values()), "review":review_by_page,
-                "review_count":sum(review_math.values()), "vector":artwork["vector"], "pixel":artwork["pixel"]}
+                        eq,rev=Counter(),Counter()
+                        lines=native_page(doc,page,pictures,vectors,mask,font_cache,eq,
+                                          rev,review_by_page,Counter(),index)
+                        if not lines and not eq:
+                            raise ValueError("non-horizontal content")
+                        editable+=1
+                        native+=sum(eq.values())
+                        reviewed+=sum(rev.values())
+                except (ValueError,RuntimeError,ArithmeticError,LookupError,TypeError,
+                        AttributeError,AssertionError,NotImplementedError):
+                    doc.element.body.clear_content()
+                    visual_page(doc,pictures,page)
+                    visual.append(number)
+                writer.flush_page(number==count)
+            if not text_seen:
+                reason="near-full-page raster coverage" if raster_seen else "no text"
+                raise NoRealText("Нет цифрового текста. OCR не поддерживается ("+reason+").")
+            if progress:
+                progress(count,count)
+            writer.finish()
+            return dict(pages=count,native_math=native,review_count=reviewed,
+                        visual_pages=visual,editable_pages=editable)
     finally:
         mask.close()
-        if active is not source:
-            active.close()
-        source.close()
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--keep-watermark-layer", action="store_true")
-    args = parser.parse_args()
-    src, dst = args.input.resolve(), args.output.resolve()
-    if src == dst or dst.suffix.casefold() != ".docx" or dst.exists():
-        parser.error("Нужно новое имя выходного файла с расширением DOCX.")
-    fd, temp = tempfile.mkstemp(suffix=".docx", dir=dst.parent)
-    os.close(fd)
-    try:
-        audit=write_doc(src, temp, not args.keep_watermark_layer)
-        with ZipFile(temp) as package:
-            package.getinfo("word/document.xml")
-            package.getinfo("[Content_Types].xml")
-        os.link(temp, dst)  # Atomic, never overwrite a DOCX created meanwhile.
-        if audit["review_count"]:
-            report=Path(str(dst)+".audit.txt")
-            rows=[
-                "ПРОВЕРКА ПЕРЕНОСА ИЗ PDF",
-                f"Страниц: {audit['pages']}. Редактируемых уравнений Word: {audit['native_math']}.",
-                f"Неоднозначных фрагментов, сохранённых визуально: {audit['review_count']}.",
-                f"Элементов схем в SVG: {audit['vector']}; в растровом виде: {audit['pixel']}.",
-                "Числа относятся к фрагментам макета, а не к количеству всех формул и рисунков PDF.",
-                "Проверка 100% совпадения не проводилась. Для отмеченных фрагментов сверяйте исходный PDF.",
-                "",
-                "Страницы с неоднозначными фрагментами:"
-            ]
-            rows.extend(f"Стр. {p}: {n}" for p,n in sorted(audit["review"].items()))
-            with report.open("x", encoding="utf-8-sig", newline="") as out:
-                out.write("\r\n".join(rows)+"\r\n")
-    finally:
-        os.unlink(temp)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except NoRealText as e:
-        print(str(e), file=sys.stderr)
-        sys.exit(10)
-    except Exception as e:
-        print(str(e), file=sys.stderr)
-        sys.exit(1)
+        writer.close()

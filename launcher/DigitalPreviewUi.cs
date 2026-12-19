@@ -9,16 +9,11 @@ namespace PdfDocxDesktop
 {
     internal static class DigitalPreviewUi
     {
-        // Host owns strict CLI invocation, timeout and atomic no-overwrite.
-        // This form starts no subprocesses; nothing remains open after it closes.
-        internal static int Run(string initialPdf, Func<string, string, Task<bool>> convert)
+        internal static int Run(string[] initial)
         {
-            if (convert == null || Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
-                return 2;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var window = new ConverterWindow(initialPdf, convert))
-                Application.Run(window);
+            using(var window=new ConverterWindow(initial)) Application.Run(window);
             return 0;
         }
 
@@ -68,161 +63,128 @@ namespace PdfDocxDesktop
             catch (NotSupportedException) { return false; }
         }
 
-        private sealed class ConverterWindow : Form
+        sealed class ConverterWindow : Form
         {
-            private readonly TextBox input;
-            private readonly TextBox output;
-            private readonly Label status;
-            private readonly Button browse;
-            private readonly Button convert;
-            private readonly Func<string, string, Task<bool>> worker;
-            private bool busy;
+            readonly ListView files=new ListView { View=View.Details,FullRowSelect=true,HideSelection=false,MultiSelect=false,ShowItemToolTips=true,Dock=DockStyle.Fill };
+            readonly Label status=new Label { Text="Добавьте PDF или перетащите их сюда.",AutoEllipsis=true,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft };
+            readonly ProgressBar bar=new ProgressBar { Maximum=1000,Dock=DockStyle.Fill };
+            readonly Button add=new Button { Text="Добавить PDF…",AutoSize=true };
+            readonly Button clear=new Button { Text="Очистить",AutoSize=true };
+            readonly Button go=new Button { Text="Конвертировать",AutoSize=true,Enabled=false };
+            readonly Button reveal=new Button { Text="Показать в папке",AutoSize=true,Enabled=false };
+            CancellationTokenSource active;
+            sealed class Item { public string Source,Output; public bool Done; }
 
-            internal ConverterWindow(string initialPdf, Func<string, string, Task<bool>> worker)
+            internal ConverterWindow(string[] initial)
             {
-                this.worker = worker;
-                Text = "ALTON   •   PDF → DOCX";
-                BackColor = Color.White;
-                ForeColor = Color.FromArgb(25,41,67);
-                AllowDrop = true;
-                DragEnter += delegate(object o, DragEventArgs e) {
-                    if (!busy && e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
+                Text="ALTON   •   PDF → Word";
+                Font=new Font("Segoe UI",10F); BackColor=Color.White; ForeColor=Color.FromArgb(25,41,67);
+                StartPosition=FormStartPosition.CenterScreen;
+                AutoScaleMode=AutoScaleMode.Font; ClientSize=new Size(780,450); MinimumSize=new Size(690,420);
+                var grid=new TableLayoutPanel{ Dock=DockStyle.Fill,ColumnCount=1,RowCount=6,Padding=new Padding(20) };
+                grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+                foreach(int h in new[]{44,38,0,20,40,52})
+                    grid.RowStyles.Add(h==0?new RowStyle(SizeType.Percent,100):new RowStyle(SizeType.Absolute,h));
+                grid.Controls.Add(new Label{Text="PDF  →  Word",Font=new Font("Segoe UI",18F,FontStyle.Bold),AutoSize=true},0,0);
+                grid.Controls.Add(new Label{Text="DOCX сохраняются рядом с оригиналами. Двойной щелчок по строке покажет подробности.",Dock=DockStyle.Fill},0,1);
+                files.Columns.Add("Документ",300); files.Columns.Add("Результат",370);
+                files.Resize+=delegate { files.Columns[0].Width=files.ClientSize.Width*42/100; files.Columns[1].Width=Math.Max(120,files.ClientSize.Width-files.Columns[0].Width-26); };
+                files.SelectedIndexChanged+=delegate { RefreshReveal(); };
+                files.DoubleClick+=delegate { if(files.SelectedItems.Count==1) MessageBox.Show(this,files.SelectedItems[0].ToolTipText,"ALTON"); };
+                grid.Controls.Add(files,0,2); grid.Controls.Add(bar,0,3); grid.Controls.Add(status,0,4);
+                var buttons=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,Padding=new Padding(0,6,0,0)};
+                go.FlatStyle=FlatStyle.Flat; go.BackColor=Color.FromArgb(23,84,188); go.ForeColor=Color.White;
+                foreach(var b in new[]{add,clear,reveal,go}) { b.Padding=new Padding(5,2,5,2); buttons.Controls.Add(b); }
+                grid.Controls.Add(buttons,0,5); Controls.Add(grid);
+                add.Click+=delegate { using(var dlg=new OpenFileDialog{Title="Добавить PDF",Filter="Документы PDF|*.pdf",Multiselect=true,RestoreDirectory=true})
+                    if(dlg.ShowDialog(this)==DialogResult.OK) AddFiles(dlg.FileNames); };
+                clear.Click+=delegate { files.Items.Clear(); bar.Value=0; go.Enabled=false; status.Text="Добавьте PDF."; RefreshReveal(); };
+                go.Click+=delegate { if(active!=null) Stop(); else StartBatch(); };
+                reveal.Click+=delegate {
+                    if(files.SelectedItems.Count!=1) return;
+                    string path=((Item)files.SelectedItems[0].Tag).Output;
+                    if(!File.Exists(path)) { status.Text="Файл перемещён или удалён."; return; }
+                    try { System.Diagnostics.Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"),"/select,\""+path+"\""); }
+                    catch(Exception) { status.Text=path; }
                 };
-                DragDrop += delegate(object o, DragEventArgs e) {
-                    var items = e.Data.GetData(DataFormats.FileDrop) as string[];
-                    if (!busy && items != null && items.Length == 1) Pick(items[0]);
+                AllowDrop=true;
+                DragEnter+=delegate(object o,DragEventArgs e) { if(active==null && e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect=DragDropEffects.Copy; };
+                DragDrop+=delegate(object o,DragEventArgs e) { if(active==null) AddFiles(e.Data.GetData(DataFormats.FileDrop) as string[]); };
+                FormClosing+=delegate(object o,FormClosingEventArgs e) {
+                    if(active!=null && e.CloseReason==CloseReason.UserClosing) { e.Cancel=true; Stop(); }
                 };
-                StartPosition = FormStartPosition.CenterScreen;
-                AutoScaleMode = AutoScaleMode.Font;
-                Font = new Font("Segoe UI", 10F);
-                MinimumSize = new Size(550, 340);
-                ClientSize = new Size(610, 313);
+                Shown+=delegate { if(initial.Length>0) { AddFiles(initial); if(go.Enabled) StartBatch(); } };
+            }
 
-                var grid = new TableLayoutPanel {
-                    ColumnCount = 2, RowCount = 6, Dock = DockStyle.Fill,
-                    Padding = new Padding(18)
-                };
-                grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-                grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-                for (int i = 0; i < 5; i++)
-                    grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-
-                Label heading = new Label { Text = "PDF  →  Word", AutoSize = true,
-                    Font = new Font("Segoe UI", 18F, FontStyle.Bold), Margin = new Padding(2, 0, 0, 8) };
-                grid.Controls.Add(heading, 0, 0);
-                grid.SetColumnSpan(heading, 2);
-
-                Label help = new Label { Text = "Выберите PDF или перетащите его в окно. Для работы нужен выделяемый текст.",
-                    AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(2, 0, 0, 12) };
-                grid.Controls.Add(help, 0, 1);
-                grid.SetColumnSpan(help, 2);
-
-                input = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, TabIndex = 0,
-                    AccessibleName = "Выбранный PDF", Margin = new Padding(2, 5, 6, 8) };
-                grid.Controls.Add(input, 0, 2);
-                browse = new Button { Text = "Выбрать PDF…", AutoSize = true, TabIndex = 1 };
-                browse.Click += delegate { ChoosePdf(); };
-                grid.Controls.Add(browse, 1, 2);
-
-                Label outputLabel = new Label { Text = "Куда сохранится DOCX", AutoSize = true,
-                    Margin = new Padding(2, 1, 0, 0) };
-                grid.Controls.Add(outputLabel, 0, 3);
-                output = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, TabIndex = 2,
-                    AccessibleName = "Путь выходного DOCX", Margin = new Padding(2, 5, 6, 8) };
-                grid.Controls.Add(output, 0, 4);
-                convert = new Button { Text = "Конвертировать", AutoSize = true, TabIndex = 3, Enabled = false };
-                convert.FlatStyle = FlatStyle.Flat;
-                convert.BackColor = Color.FromArgb(23,84,188);
-                convert.ForeColor = Color.White;
-                convert.Padding = new Padding(6,2,6,2);
-                convert.Click += ConvertClick;
-                grid.Controls.Add(convert, 1, 4);
-
-                status = new Label { Text = "Выберите PDF.", Dock = DockStyle.Fill,
-                    AccessibleName = "Состояние конвертации", Margin = new Padding(2, 7, 0, 0) };
-                grid.Controls.Add(status, 0, 5);
-                grid.SetColumnSpan(status, 2);
-                Controls.Add(grid);
-                AcceptButton = convert;
-                FormClosing += delegate(object sender, FormClosingEventArgs e) {
-                    if (busy) {
-                        e.Cancel = true;
-                        status.Text = "Конвертация ещё идёт. Дождитесь окончания.";
+            void RefreshReveal() {
+                reveal.Enabled=files.SelectedItems.Count==1 && ((Item)files.SelectedItems[0].Tag).Done;
+            }
+            void Stop() {
+                active.Cancel(); go.Enabled=false; status.Text="Останавливаем конвертацию…";
+            }
+            void AddFiles(string[] paths) {
+                if(paths==null) return;
+                int skipped=0;
+                foreach(string path in paths) {
+                    if(!String.Equals(Path.GetExtension(path),".pdf",StringComparison.OrdinalIgnoreCase) || files.Items.ContainsKey(path)) { skipped++; continue; }
+                    var row=new ListViewItem(Path.GetFileName(path)){Name=path,Tag=new Item{Source=path},ToolTipText=path};
+                    row.SubItems.Add("В очереди"); files.Items.Add(row);
+                }
+                status.Text="В списке "+files.Items.Count+(skipped>0?"   •   Пропущено "+skipped:"");
+                go.Enabled=files.Items.Count>0;
+            }
+            void ProgressLine(string line,string label) {
+                string[] fields=line.Split(' ');
+                int page,count;
+                if(fields.Length==3 && fields[0]=="PAGE" && int.TryParse(fields[1],out page) && int.TryParse(fields[2],out count) && count>0) {
+                    bar.Value=(int)Math.Min(1000L,1000L*page/count);
+                    status.Text=label+"Страниц обработано "+page+" из "+count;
+                } else if(line=="VERIFY") status.Text=label+"Проверяем DOCX…";
+                else if(line=="COPY") status.Text=label+"Читаем PDF…";
+            }
+            async void StartBatch() {
+                active=new CancellationTokenSource();
+                var token=active.Token;
+                add.Enabled=clear.Enabled=false; go.Text="Остановить";
+                int ok=0,bad=0,visual=0;
+                try {
+                    foreach(ListViewItem row in files.Items) {
+                        if(token.IsCancellationRequested) break;
+                        var item=(Item)row.Tag;
+                        if(item.Done) continue;
+                        string src,dst,why;
+                        string label="Файл "+(row.Index+1)+" из "+files.Items.Count+"   •   ";
+                        row.Selected=true; row.EnsureVisible(); row.SubItems[1].Text="Обработка…";
+                        bar.Value=0; status.Text=label+"Подготовка…";
+                        try {
+                            if(!TryRequest(item.Source,out src,out dst,out why)) throw new IOException(why);
+                            string detail="";
+                            IProgress<string> progress=new Progress<string>(line=>{
+                                if(active!=null && !token.IsCancellationRequested && !item.Done) ProgressLine(line,label);
+                            });
+                            bool success=await Task.Run(()=>PdfDocxLauncher.ConvertOne(src,dst,token,progress.Report,out detail));
+                            if(!success) throw new IOException(detail);
+                            item.Output=dst; item.Done=true; ok++; bar.Value=1000;
+                            row.SubItems[1].Text="Готово   •   "+Path.GetFileName(dst);
+                            row.ToolTipText=dst;
+                            if(detail.StartsWith("DONE ") && !detail.StartsWith("DONE 0")) {
+                                string[] parts=detail.Split(new[]{' '},3);
+                                visual++;
+                                row.SubItems[1].Text="Готово   •   Страниц картинкой — "+parts[1];
+                                row.ToolTipText+="\r\nСтраницы без редактирования (первые 12) — "+(parts.Length>2?parts[2]:"");
+                            }
+                            RefreshReveal();
+                        } catch(OperationCanceledException) { row.SubItems[1].Text="Остановлено"; break; }
+                        catch(Exception ex) { bad++; row.SubItems[1].Text=ex.Message; row.ToolTipText=item.Source+"\r\n"+ex.Message; }
                     }
-                };
-                if (!String.IsNullOrWhiteSpace(initialPdf))
-                    Shown += delegate {
-                        Pick(initialPdf);
-                        if (convert.Enabled) convert.PerformClick();
-                    };
-            }
-
-            private void ChoosePdf()
-            {
-                if (busy) return;
-                using (var dialog = new OpenFileDialog {
-                    Title = "Выберите PDF", Filter = "Документы PDF (*.pdf)|*.pdf",
-                    Multiselect = false, CheckFileExists = true, CheckPathExists = true,
-                    AddExtension = false, RestoreDirectory = true,
-                    InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
-                })
-                    if (dialog.ShowDialog(this) == DialogResult.OK)
-                        Pick(dialog.FileName);
-            }
-
-            private void Pick(string path)
-            {
-                string a, b, error;
-                convert.Text = "Конвертировать";
-                input.Text = path;
-                if (!TryRequest(path, out a, out b, out error))
-                {
-                    output.Clear(); convert.Enabled = false; status.Text = error; return;
+                    status.Text=(token.IsCancellationRequested?"Остановлено. ":"")+"Готово "+ok+"   •   Ошибок "+bad+"   •   Файлов со страницами-картинками "+visual;
+                    if(ok>0) System.Media.SystemSounds.Asterisk.Play();
+                } finally {
+                    active.Dispose(); active=null; add.Enabled=clear.Enabled=true;
+                    go.Text="Конвертировать"; go.Enabled=false;
+                    foreach(ListViewItem row in files.Items) if(!((Item)row.Tag).Done) go.Enabled=true;
                 }
-                input.Text = a; output.Text = b; convert.Enabled = true;
-                status.Text = "DOCX будет сохранён рядом с PDF.";
-            }
-
-            private async void ConvertClick(object sender, EventArgs e)
-            {
-                if (busy) return;
-                if (convert.Text == "Показать в папке" && File.Exists(output.Text)) {
-                    try {
-                        System.Diagnostics.Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "/select,\"" + output.Text + "\"");
-                    } catch (Exception) { status.Text = "Откройте папку PDF в Проводнике."; }
-                    return;
-                }
-                string a, b, error;
-                if (!TryRequest(input.Text, out a, out b, out error))
-                {
-                    convert.Enabled = false; status.Text = error; return;
-                }
-                output.Text = b; busy = true; browse.Enabled = convert.Enabled = false;
-                status.Text = "Конвертация…";
-                bool success = false;
-                try
-                {
-                    success = await Task.Run(() => worker(a, b));
-                    success = success && File.Exists(b) && new FileInfo(b).Length > 0;
-                }
-                catch (Exception)
-                {
-                    success = false;
-                }
-                finally
-                {
-                    busy = false; browse.Enabled = true; convert.Enabled = true;
-                }
-                if (success) {
-                    convert.Text = "Показать в папке";
-                    System.Media.SystemSounds.Asterisk.Play();
-                }
-                status.Text = success ? "Готово. DOCX сохранён рядом с PDF." :
-                    "Проверьте доступ к папке и PDF. Нужен текстовый файл до 76 страниц и 64 МиБ без форм и повёрнутых страниц.";
             }
         }
     }
 }
-
-

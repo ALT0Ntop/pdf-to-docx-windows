@@ -22,12 +22,40 @@ jobs:
       - run: |
           python -m pip install --only-binary=:all: --no-deps --require-hashes -r requirements-build.lock
       - run: python -I -B tests/test_cli.py -v
+      - run: python -I -B tests/test_long.py 1501 --large
       - run: python -B build.py
-      - run: python -B tests/test_offline.py dist/ALTON-PDF-Docx-0.2.0-Setup.exe
+      - run: python -B tests/test_offline.py dist/ALTON-PDF-Docx-0.3.0-Setup.exe
+      - name: Check MSIX registration on the disposable Windows runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msix = Join-Path $env:RUNNER_TEMP 'ALTON-test.msix'
+          $setup = (Resolve-Path 'dist/ALTON-PDF-Docx-0.3.0-Setup.exe').Path
+          $export = Start-Process -FilePath $setup -ArgumentList "--export-msix `"$msix`"" -Wait -PassThru -WindowStyle Hidden
+          if ($export.ExitCode -ne 0) { throw 'MSIX export failed' }
+          if (-not (Get-Command Add-AppxPackage -ErrorAction SilentlyContinue) -or
+              -not (Get-Command Add-AppxPackage).Parameters.ContainsKey('AllowUnsigned')) {
+            Write-Warning 'This runner lacks Windows 11 MSIX registration support.'
+            exit 0
+          }
+          if (Get-AppxPackage -Name ALT0Ntop.PdfDocx.Preview) { throw 'Unexpected pre-existing package' }
+          Add-AppxPackage -Path $msix -AllowUnsigned -ErrorAction Stop
+          $app = Get-AppxPackage -Name ALT0Ntop.PdfDocx.Preview
+          if (-not $app) { throw 'MSIX registration failed' }
+          try {
+            $manifest = Get-AppxPackageManifest -Package $app.PackageFullName
+            if ($manifest.OuterXml -notmatch 'windows.fileExplorerContextMenus') { throw 'Missing Explorer command' }
+            Write-Output 'PASS: Windows registered ALTON with the File Explorer context menu extension'
+          } finally {
+            Remove-AppxPackage -Package $app.PackageFullName
+          }
       - uses: actions/upload-artifact@v6
         with:
           name: windows-release
-          path: dist/*
+          path: |
+            dist/ALTON-PDF-Docx-0.3.0-Setup.exe
+            dist/ALTON-PDF-Docx-0.3.0-Source.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
   release:
     needs: build
@@ -45,7 +73,7 @@ jobs:
         run: |
           cd dist
           sha256sum --check SHA256SUMS.txt
-          gh release create v0.2.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "ALTON 0.2.0 · PDF → Word для Windows x64" \
-            --notes "Скачайте ALTON-PDF-Docx-0.2.0-Setup.exe. Python уже внутри, интернет при установке не нужен. Включите пункт меню Проводника или перетащите PDF в окно. Для цифровых PDF до 76 страниц и 64 МиБ. Без OCR. Сборка не подписана. Не отключайте защиту Windows." \
-            ALTON-PDF-Docx-0.2.0-Setup.exe ALTON-PDF-Docx-0.2.0-Source.zip SHA256SUMS.txt
+          gh release create v0.3.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "ALTON 0.3.0 · PDF → Word для Windows x64" \
+            --notes "Скачайте ALTON-PDF-Docx-0.3.0-Setup.exe. Python уже внутри, интернет при установке не нужен. Сняты ограничения в 76 страниц и 64 МиБ. Есть очередь файлов и отмена. Вариант «Windows 11 — первое меню PDF» использует тестовый неподписанный MSIX и требует прав администратора. Обычная установка без администратора добавляет пункт в классическое меню. Сложные страницы могут стать изображениями. Без OCR. Не отключайте защиту Windows." \
+            ALTON-PDF-Docx-0.3.0-Setup.exe ALTON-PDF-Docx-0.3.0-Source.zip SHA256SUMS.txt

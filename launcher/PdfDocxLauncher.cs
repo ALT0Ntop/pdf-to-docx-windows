@@ -1,106 +1,84 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
-using System.Threading.Tasks;
 using PdfDocxDesktop;
 
 internal static class PdfDocxLauncher
 {
-    const int DeadlineMs = 600000;
-    static bool quiet;
+    internal static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
 
     [STAThread]
     static int Main(string[] args)
     {
-        quiet = args.Length == 2 && args[0] == "--quiet";
-        if (!InstallationReady(AppDomain.CurrentDomain.BaseDirectory))
-            return Fail("INSTALL_NOT_READY: Установка не завершена. Запустите установщик или проверьте зависимости.", 2);
-        if (!quiet && args.Length <= 1)
-            return DigitalPreviewUi.Run(args.Length == 0 ? null : args[0],
-                (src,dst) => Task.FromResult(FromPicker(src,dst)));
-        if (!quiet && args.Length != 1)
-            return Fail("Выберите один локальный PDF-файл.", 2);
-        try
-        {
-            string root = AppDomain.CurrentDomain.BaseDirectory;
-            string source = LocalFile(args[quiet ? 1 : 0]);
-            if (!File.Exists(source) || !String.Equals(Path.GetExtension(source),".pdf",StringComparison.OrdinalIgnoreCase))
-                return Fail("Нужен существующий локальный PDF-файл.", 2);
-            string cli = Path.Combine(root,"digital_preview.py");
-            if (!File.Exists(cli))
-                return Fail("Рядом с лаунчером не найден digital_preview.py.", 2);
-            string python = ReadPython(root);
-            string checkedSource, output, error;
-            if (!DigitalPreviewUi.TryRequest(source,out checkedSource,out output,out error)) return Fail(error,2);
-            uint code = OwnedChildJob.RunWithExitCode(python,root,
-                new[]{"-I","-B","-X","utf8",cli,checkedSource,"--output",output},DeadlineMs);
-            if (code != 0)
-                return Fail("PDF не преобразован. Чтобы увидеть причину, запустите digital_preview.py для этого файла в терминале.", 1);
-            return 0;
+        bool quiet = args.Length > 0 && args[0] == "--quiet";
+        if (!File.Exists(Path.Combine(Root,"INSTALL-READY.txt")) ||
+            File.Exists(Path.Combine(Root,"INSTALL-INCOMPLETE.txt")) ||
+            !File.Exists(Path.Combine(Root,@"runtime\python.exe")) ||
+            !File.Exists(Path.Combine(Root,"digital_preview.py"))) {
+            if (!quiet) MessageBox.Show("Установка неполная. Переустановите ALTON.");
+            return 2;
         }
-        catch (TimeoutException)
-        {
-            return Fail("Преобразование остановлено по тайм-ауту. Проверьте папку вывода перед повторным запуском.", 124);
-        }
-        catch (InvalidDataException e) { return Fail(e.Message, 2); }
-        catch (ArgumentException) { return Fail("Нужен абсолютный путь к локальному файлу.", 2); }
-        catch (IOException) { return Fail("Не удалось прочитать PDF или запустить локальный конвертер.", 1); }
-        catch (UnauthorizedAccessException) { return Fail("Нет доступа к PDF или к локальному конвертеру.", 1); }
-    }
-
-    static bool InstallationReady(string root)
-    {
-        try {
-            var a=File.GetAttributes(Path.Combine(root,"INSTALL-READY.txt"));
-            if((a&(FileAttributes.Directory|FileAttributes.ReparsePoint|FileAttributes.Offline))!=0) return false;
+        if (!quiet) return DigitalPreviewUi.Run(args);
+        if (args.Length < 2) return 2;
+        int result = 0;
+        for(int i=1;i<args.Length;i++) {
+            string src,dst,error;
+            if(!DigitalPreviewUi.TryRequest(args[i],out src,out dst,out error)) {
+                Console.Error.WriteLine(error); result=2; continue;
+            }
             try {
-                File.GetAttributes(Path.Combine(root,"INSTALL-INCOMPLETE.txt"));
-                return false;
-            } catch(FileNotFoundException) { return true; }
-        } catch(IOException) { return false; }
-          catch(UnauthorizedAccessException) { return false; }
+                string line;
+                if(!ConvertOne(src,dst,CancellationToken.None,delegate{},out line)) {
+                    Console.Error.WriteLine(line); result=1;
+                }
+            } catch(Exception ex) { Console.Error.WriteLine(ex.Message); result=1; }
+        }
+        return result;
     }
 
-    static bool FromPicker(string input,string output)
+    static string ReadStatus(string path)
     {
         try {
-            string root=AppDomain.CurrentDomain.BaseDirectory;
-            string expected, source, error;
-            if(!DigitalPreviewUi.TryRequest(input,out source,out expected,out error) ||
-               !String.Equals(expected,output,StringComparison.OrdinalIgnoreCase)) return false;
-            string cli=Path.Combine(root,"digital_preview.py");
-            if(!File.Exists(cli))return false;
-            return OwnedChildJob.RunWithExitCode(ReadPython(root),root,
-                new[]{"-I","-B","-X","utf8",cli,source,"--output",expected},DeadlineMs)==0;
-        } catch(Exception) { return false; }
+            using(var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite)) {
+                f.Position=Math.Max(0,f.Length-2048);
+                using(var r=new StreamReader(f,Encoding.UTF8)) {
+                    string[] lines=r.ReadToEnd().TrimEnd('\r','\n').Split('\n');
+                    return lines[lines.Length-1].Trim();
+                }
+            }
+        } catch(IOException) { return ""; }
     }
 
-    static string ReadPython(string root)
+    internal static bool ConvertOne(string src,string dst,CancellationToken token,Action<string> progress,out string message)
     {
-        string candidate=Path.Combine(root,@"runtime\python.exe");
-        if (!File.Exists(candidate))
-            throw new InvalidDataException("Переустановите ALTON. Встроенный Python отсутствует.");
-        return candidate;
-    }
-
-    static string LocalFile(string value)
-    {
-        if (String.IsNullOrEmpty(value) || value.Length<4 || !Char.IsLetter(value[0]) ||
-            value[1]!=':' || (value[2]!='\\' && value[2]!='/') ||
-            value.IndexOfAny(new[]{'\0','\r','\n','"'})>=0 || value.IndexOf(':',2)>=0)
-            throw new ArgumentException("Local absolute path required");
-        string path=Path.GetFullPath(value);
-        var drive=new DriveInfo(Path.GetPathRoot(path));
-        if (drive.DriveType!=DriveType.Fixed && drive.DriveType!=DriveType.Removable)
-            throw new ArgumentException("Local volume required");
-        return path;
-    }
-
-    static int Fail(string text,int code)
-    {
-        if (quiet) Console.Error.WriteLine(text);
-        else MessageBox.Show(text,"PDF → DOCX",MessageBoxButtons.OK,MessageBoxIcon.Error);
-        return code;
+        string id=Guid.NewGuid().ToString("N");
+        string stem=Path.Combine(Path.GetTempPath(),"ALTON-"+id);
+        string log=stem+".log",stop=stem+".stop", last="";
+        DateTime? cancelling=null;
+        try {
+            uint rc=OwnedChildJob.RunWithExitCode(Path.Combine(Root,@"runtime\python.exe"),Root,
+                new[]{"-I","-B","-X","utf8",Path.Combine(Root,"digital_preview.py"),src,"--output",dst,"--job",id},
+                delegate {
+                    if(token.IsCancellationRequested) {
+                        if(!cancelling.HasValue) {
+                            cancelling=DateTime.UtcNow;
+                            using(File.Open(stop,FileMode.CreateNew,FileAccess.Write)) {}
+                        }
+                        if((DateTime.UtcNow-cancelling.Value).TotalSeconds>30) throw new OperationCanceledException();
+                    }
+                    string next=ReadStatus(log);
+                    if(next.Length>0 && next!=last) { last=next; progress(last); }
+                });
+            message=ReadStatus(log);
+            if(rc==0 && File.Exists(dst) && new FileInfo(dst).Length>0) return true;
+            if(rc==3 || token.IsCancellationRequested) throw new OperationCanceledException();
+            message=message.StartsWith("ERROR ")?message.Substring(6):"Конвертация прервалась. Проверьте PDF и свободное место.";
+            return false;
+        }
+        finally {
+            foreach(var path in new[]{stop,log}) try { File.Delete(path); } catch(IOException) {} catch(UnauthorizedAccessException) {}
+        }
     }
 }

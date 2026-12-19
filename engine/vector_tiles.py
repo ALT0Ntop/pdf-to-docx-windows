@@ -2,9 +2,6 @@
 import hashlib
 from lxml import etree
 
-from docx.opc.constants import RELATIONSHIP_TYPE as RT
-from docx.opc.packuri import PackURI
-from docx.parts.image import ImagePart
 
 SVG = "http://www.w3.org/2000/svg"
 OFFICE_SVG = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
@@ -35,8 +32,8 @@ class VectorPage:
 
 
 class VectorPictures:
-    def __init__(self, document, total_cap=32 * 1024 * 1024, tile_cap=512 * 1024):
-        self.part = document.part
+    def __init__(self, document, writer, total_cap=32 * 1024 * 1024, tile_cap=512 * 1024):
+        self.writer = writer
         self.total_cap = total_cap
         self.tile_cap = tile_cap
         self.total = 0
@@ -53,9 +50,7 @@ class VectorPictures:
                 return False
             ident = len(self.ids) + 1
             rid = f"rIdDotPdfVector{ident}"
-            image = ImagePart(PackURI(f"/word/media/dotpdf-vector-{ident}.svg"),
-                              "image/svg+xml", payload)
-            self.part.rels.add_relationship(RT.IMAGE, image, rid)
+            self.writer.picture(rid, payload, "svg")
             self.ids[digest] = rid
             self.total += len(payload)
         blip = next(inline.iter(f"{{{DML}}}blip"))
